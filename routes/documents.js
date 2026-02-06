@@ -13,6 +13,22 @@ const mapper = require('../services/etl/mapper');
 const featureExtractor = require('../services/etl/featureExtractor');
 const logger = require('../utils/logger');
 
+// Helper function to detect if CSV is financial statement format
+function detectFinancialStatementFormat(columns) {
+  const lowerColumns = columns.map(c => c.toLowerCase());
+
+  // Financial statement indicators
+  const hasRevenue = lowerColumns.some(c => c.includes('revenue') || c.includes('sales'));
+  const hasCOGS = lowerColumns.some(c => c.includes('cogs') || c.includes('cost_of'));
+  const hasOperatingExpenses = lowerColumns.some(c => c.includes('operating_expense') || c.includes('opex'));
+  const hasEmployeeCosts = lowerColumns.some(c => c.includes('employee') || c.includes('salary'));
+
+  // If it has multiple financial statement columns, it's aggregated data
+  const statementColumnCount = [hasRevenue, hasCOGS, hasOperatingExpenses, hasEmployeeCosts].filter(Boolean).length;
+
+  return statementColumnCount >= 2;
+}
+
 // @route   POST /api/documents/upload
 // @desc    Upload financial document
 // @access  Private
@@ -47,20 +63,19 @@ router.post(
 
       logger.info(`Document uploaded: ${req.file.originalname} by user ${req.user.email}`);
 
-      // Start processing asynchronously
-      processDocument(document._id).catch((error) => {
-        logger.error(`Document processing failed: ${error.message}`);
-      });
+      // Process document and wait for result to show in dialog
+      const processingResult = await processDocument(document._id);
 
       res.status(201).json({
         status: 'success',
-        message: 'Document uploaded successfully. Processing started.',
+        message: 'Document uploaded and processed successfully.',
         document: {
           id: document._id,
           fileName: document.originalName,
           fileType: document.fileType,
-          processingStatus: document.processingStatus,
+          processingStatus: 'completed',
         },
+        extractedData: processingResult?.success ? processingResult : null,
       });
     } catch (error) {
       // Clean up uploaded file on error
@@ -88,48 +103,81 @@ async function processDocument(documentId) {
       throw new Error(extractResult.error);
     }
 
-    // Step 2: Normalize data
-    const normalizeResult = normalizer.normalize(extractResult.data);
-    if (!normalizeResult.success) {
-      throw new Error(normalizeResult.error);
+    // Check if this is a financial statement (aggregated data) or transaction data
+    const isFinancialStatement = detectFinancialStatementFormat(extractResult.columns);
+
+    let financialData;
+
+    if (isFinancialStatement) {
+      logger.info('Detected financial statement format - using specialized parser');
+      const financialStatementParser = require('../services/etl/financialStatementParser');
+      const parseResult = financialStatementParser.parseFinancialStatements(extractResult.data);
+
+      if (!parseResult.success) {
+        throw new Error(parseResult.error);
+      }
+
+      const financialDataFormat = financialStatementParser.toFinancialDataFormat(parseResult);
+
+      // Save financial data
+      financialData = await FinancialData.create({
+        userId: document.userId,
+        documentId: document._id,
+        ...financialDataFormat,
+      });
+
+      // Update document
+      document.extractedData = {
+        rowCount: extractResult.rowCount,
+        columns: extractResult.columns,
+        format: 'financial_statement',
+      };
+    } else {
+      logger.info('Detected transaction format - using standard pipeline');
+      // Step 2: Normalize data
+      const normalizeResult = normalizer.normalize(extractResult.data);
+      if (!normalizeResult.success) {
+        throw new Error(normalizeResult.error);
+      }
+
+      // Step 3: Map to financial categories
+      const mapResult = mapper.mapToFinancialCategories(
+        normalizeResult.data,
+        normalizeResult.schema
+      );
+      if (!mapResult.success) {
+        throw new Error(mapResult.error);
+      }
+
+      // Auto-categorize transactions
+      const categorizedData = mapper.autoCategorize(mapResult.data);
+
+      // Step 4: Extract features
+      const featureResult = featureExtractor.extract(categorizedData);
+      if (!featureResult.success) {
+        throw new Error(featureResult.error);
+      }
+
+      // Save financial data
+      financialData = await FinancialData.create({
+        userId: document.userId,
+        documentId: document._id,
+        ...featureResult.features,
+      });
+
+      // Update document with extracted data
+      document.extractedData = {
+        rowCount: extractResult.rowCount,
+        columns: extractResult.columns,
+        format: 'transactions',
+      };
     }
 
-    // Step 3: Map to financial categories
-    const mapResult = mapper.mapToFinancialCategories(
-      normalizeResult.data,
-      normalizeResult.schema
-    );
-    if (!mapResult.success) {
-      throw new Error(mapResult.error);
-    }
-
-    // Auto-categorize transactions
-    const categorizedData = mapper.autoCategorize(mapResult.data);
-
-    // Step 4: Extract features
-    const featureResult = featureExtractor.extract(categorizedData);
-    if (!featureResult.success) {
-      throw new Error(featureResult.error);
-    }
-
-    // Save financial data
-    const financialData = await FinancialData.create({
-      userId: document.userId,
-      documentId: document._id,
-      ...featureResult.features,
-    });
-
-    // Update document with extracted data
-    document.extractedData = {
-      rowCount: extractResult.rowCount,
-      columns: extractResult.columns,
-    };
     document.metadata = {
       ...document.metadata,
       processedAt: new Date(),
       rowCount: extractResult.rowCount,
       columnCount: extractResult.columns.length,
-      dateRange: mapper.getDateRange(categorizedData),
     };
     document.processingStatus = 'completed';
     await document.save();
@@ -144,6 +192,19 @@ async function processDocument(documentId) {
       logger.error(`Auto-analysis generation failed: ${analysisError.message}`);
       // Don't fail the whole process if analysis fails
     }
+
+    // Return the extracted financial data for preview
+    return {
+      success: true,
+      financialData: {
+        revenue: financialData.revenue,
+        expenses: financialData.expenses,
+        profitability: financialData.profitability,
+        period: financialData.period,
+      },
+      extractedRows: extractResult.rowCount,
+      columns: extractResult.columns,
+    };
 
   } catch (error) {
     logger.error(`Document processing error: ${error.message}`);

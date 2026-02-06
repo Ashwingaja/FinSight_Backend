@@ -32,7 +32,7 @@ class DataMapper {
   // Find matching column for a category
   findColumn(columns, category) {
     const patterns = this.patterns[category] || [];
-    
+
     for (const pattern of patterns) {
       const match = columns.find((col) =>
         col.toLowerCase().includes(pattern.toLowerCase())
@@ -47,7 +47,7 @@ class DataMapper {
   mapToFinancialCategories(normalizedData, schema) {
     try {
       const columns = Object.keys(schema);
-      
+
       // Identify key columns
       const mapping = {
         date: this.findColumn(columns, 'date'),
@@ -77,9 +77,33 @@ class DataMapper {
           mapped.type = mapped.debit > 0 ? 'expense' : 'income';
         } else if (mapping.amount) {
           mapped.amount = row[mapping.amount] || 0;
-          mapped.type = mapped.amount < 0 ? 'expense' : 'income';
-          mapped.debit = mapped.amount < 0 ? Math.abs(mapped.amount) : 0;
-          mapped.credit = mapped.amount > 0 ? mapped.amount : 0;
+
+          // Try to determine type from category/type column first
+          if (mapping.category && row[mapping.category]) {
+            const categoryValue = row[mapping.category].toString().toLowerCase();
+            if (categoryValue.includes('income') || categoryValue.includes('credit') ||
+              categoryValue.includes('revenue') || categoryValue.includes('receipt')) {
+              mapped.type = 'income';
+            } else if (categoryValue.includes('expense') || categoryValue.includes('debit') ||
+              categoryValue.includes('payment') || categoryValue.includes('withdrawal')) {
+              mapped.type = 'expense';
+            } else {
+              // Use description-based detection
+              mapped.type = this.detectTransactionType(row[mapping.description] || '');
+            }
+          } else {
+            // Fallback to description-based detection
+            mapped.type = this.detectTransactionType(row[mapping.description] || '');
+          }
+
+          // Set debit/credit based on type
+          if (mapped.type === 'expense') {
+            mapped.debit = Math.abs(mapped.amount);
+            mapped.credit = 0;
+          } else {
+            mapped.debit = 0;
+            mapped.credit = Math.abs(mapped.amount);
+          }
         }
 
         mapped.balance = row[mapping.balance] || null;
@@ -101,6 +125,43 @@ class DataMapper {
         error: error.message,
       };
     }
+  }
+
+  // Detect transaction type from description
+  detectTransactionType(description) {
+    const lowerDesc = description.toLowerCase();
+
+    // Income keywords
+    const incomeKeywords = [
+      'sales', 'revenue', 'income', 'receipt', 'deposit', 'credit',
+      'payment received', 'collection', 'invoice', 'billing', 'consulting',
+      'service fee', 'commission', 'interest earned', 'dividend', 'refund received'
+    ];
+
+    // Expense keywords
+    const expenseKeywords = [
+      'expense', 'payment', 'debit', 'withdrawal', 'purchase', 'buy',
+      'rent', 'salary', 'wages', 'utility', 'bill', 'tax', 'fee',
+      'subscription', 'insurance', 'loan', 'emi', 'supplies', 'fuel',
+      'maintenance', 'repair', 'advertising', 'marketing'
+    ];
+
+    // Check income keywords first
+    for (const keyword of incomeKeywords) {
+      if (lowerDesc.includes(keyword)) {
+        return 'income';
+      }
+    }
+
+    // Check expense keywords
+    for (const keyword of expenseKeywords) {
+      if (lowerDesc.includes(keyword)) {
+        return 'expense';
+      }
+    }
+
+    // Default to expense if unclear
+    return 'expense';
   }
 
   // Categorize transactions based on description
